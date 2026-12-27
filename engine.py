@@ -49,10 +49,12 @@ from fontTools.pens.transformPen import TransformPen
 from fontTools.ttLib import TTFont
 
 USER_AGENT = "gpx2engraving/1.0 (laser engraving map generator)"
+HEADERS = {} if sys.platform == "emscripten" else {"User-Agent": USER_AGENT}   # browsers: no custom header (CORS)
 IGN_WMS = "https://data.geopf.fr/wms-r/wms"
 IGN_WFS = "https://data.geopf.fr/wfs/ows"
 OVERPASS_URLS = ["https://overpass-api.de/api/interpreter",
-                 "https://overpass.kumi.systems/api/interpreter"]
+                 "https://overpass.kumi.systems/api/interpreter",
+                 "https://overpass.private.coffee/api/interpreter"]
 
 # Laser operations. LightBurn creates one layer per colour on import, so by default every
 # element of the same operation shares the same LightBurn palette colour: three layers only.
@@ -418,7 +420,7 @@ class Layout:
 # External data: DEM and water bodies
 # ----------------------------------------------------------------------------
 def http_get(url, params, timeout=180):
-    return requests.get(url, params=params, headers={"User-Agent": USER_AGENT}, timeout=timeout)
+    return requests.get(url, params=params, headers=HEADERS, timeout=timeout)
 
 
 def fetch_dem(bbox, res, cache_dir, layer="ELEVATION.ELEVATIONGRIDCOVERAGE.HIGHRES", tile=1800):
@@ -501,17 +503,22 @@ def fetch_water_ign(bbox):
 def fetch_water_osm(bbox_wgs):
     south, west, north, east = bbox_wgs
     bb = f"({south},{west},{north},{east})"
-    q = (f'[out:json][timeout:90];(way["natural"="water"]{bb};relation["natural"="water"]{bb};'
+    q = (f'[out:json][timeout:40];(way["natural"="water"]{bb};relation["natural"="water"]{bb};'
          f'way["landuse"="reservoir"]{bb};);out body geom;')
     last = None
     for url in OVERPASS_URLS:
         try:
-            r = requests.post(url, data={"data": q}, headers={"User-Agent": USER_AGENT}, timeout=120)
-            if r.status_code == 200:
-                break
-            last = f"{r.status_code}"
-        except requests.RequestException as e:
+            r = requests.post(url, data={"data": q}, headers=HEADERS, timeout=45)
+            if r.status_code != 200:
+                raise RuntimeError(f"HTTP {r.status_code}")
+            data = r.json()                                      # busy mirrors may answer 200 with HTML
+            if "runtime error" in data.get("remark", ""):        # ... or with truncated results
+                raise RuntimeError(data["remark"])
+            elements = data["elements"]
+            break
+        except Exception as e:
             last = str(e)
+            log(f"  ! Overpass mirror {url.split('/')[2]} failed: {last}")
     else:
         raise RuntimeError(f"Overpass request failed: {last}")
     tr = Transformer.from_crs(4326, 2154, always_xy=True)
@@ -523,7 +530,7 @@ def fetch_water_osm(bbox_wgs):
         return list(zip(x, y))
 
     polys, names = [], []
-    for e in r.json().get("elements", []):
+    for e in elements:
         nm = e.get("tags", {}).get("name") or e.get("tags", {}).get("water") or "?"
         if e["type"] == "way" and len(e.get("geometry", [])) >= 4:
             rg = ring(e["geometry"])
@@ -1050,25 +1057,31 @@ def build(args):
     # ---- water bodies ----
     water_polys, water_names = [], []
     if args.water != "none":
-        try:
-            if args.water == "ign":
-                polys, names = fetch_water_ign((fx0, fy0, fx1, fy1))
-            else:
-                tr_inv = Transformer.from_crs(2154, 4326, always_xy=True)
-                lon0, lat0 = tr_inv.transform(fx0, fy0)
-                lon1, lat1 = tr_inv.transform(fx1, fy1)
-                polys, names = fetch_water_osm((lat0, lon0, lat1, lon1))
-            min_area_m2 = args.water_min_area / (lay.scale ** 2)
-            for p, nm in zip(polys, names):
-                c = p.intersection(frame_poly)
-                parts = [q for q in iter_polys(c) if q.area >= min_area_m2]
-                if not parts:
-                    continue
-                water_polys.append(unary_union(parts).simplify(tol_m))
-                water_names.append(nm)
-            log(f"Water bodies ({args.water}): {len(water_polys)} kept: " + ", ".join(dict.fromkeys(water_names)))
-        except Exception as e:
-            log(f"  ! water bodies skipped: {e}")
+        fallback = "osm" if args.water == "ign" else "ign"
+        for src in (args.water, fallback):
+            try:
+                if src == "ign":
+                    polys, names = fetch_water_ign((fx0, fy0, fx1, fy1))
+                else:
+                    tr_inv = Transformer.from_crs(2154, 4326, always_xy=True)
+                    lon0, lat0 = tr_inv.transform(fx0, fy0)
+                    lon1, lat1 = tr_inv.transform(fx1, fy1)
+                    polys, names = fetch_water_osm((lat0, lon0, lat1, lon1))
+                min_area_m2 = args.water_min_area / (lay.scale ** 2)
+                kept = []
+                for p, nm in zip(polys, names):
+                    c = p.intersection(frame_poly)
+                    parts = [q for q in iter_polys(c) if q.area >= min_area_m2]
+                    if parts:
+                        kept.append((unary_union(parts).simplify(tol_m), nm))
+                water_polys = [p for p, _ in kept]
+                water_names = [nm for _, nm in kept]
+                log(f"Water bodies ({src}): {len(water_polys)} kept: " + ", ".join(dict.fromkeys(water_names)))
+                break
+            except Exception as e:
+                log(f"  ! water source {src} failed: {e}" + (f"; trying {fallback}" if src != fallback else ""))
+        else:
+            log("  ! water bodies skipped: both sources failed")
     if water_polys:
         wu = unary_union(water_polys)
         erase = wu if erase is None else unary_union([erase, wu])

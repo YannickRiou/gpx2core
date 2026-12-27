@@ -18,6 +18,7 @@ from collections import OrderedDict
 import numpy as np
 
 USER_AGENT = "gpx2map/1.0 (https://github.com/YannickRiou/gpx2map)"
+HEADERS = {} if sys.platform == "emscripten" else {"User-Agent": USER_AGENT}   # browsers: no custom header (CORS)
 IGN_WMS = "https://data.geopf.fr/wms-r/wms"
 
 
@@ -271,7 +272,7 @@ def fetch_ortho(bbox, width_px, height_px, cache_dir, layer="ORTHOIMAGERY.ORTHOP
             params = dict(SERVICE="WMS", VERSION="1.3.0", REQUEST="GetMap", LAYERS=layer, STYLES="",
                           CRS="EPSG:2154", BBOX=f"{bx0},{by0},{bx1},{by1}",
                           WIDTH=c1 - c0, HEIGHT=r1 - r0, FORMAT="image/jpeg")
-            r = requests.get(IGN_WMS, params=params, headers={"User-Agent": USER_AGENT}, timeout=180)
+            r = requests.get(IGN_WMS, params=params, headers=HEADERS, timeout=180)
             ct = r.headers.get("content-type", "")
             if r.status_code != 200 or not ct.startswith("image/"):
                 raise RuntimeError(f"IGN WMS request failed ({r.status_code}, {ct}): {r.text[:200]}")
