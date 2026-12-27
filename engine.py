@@ -1047,7 +1047,8 @@ def build(args):
     frame_poly = box(fx0, fy0, fx1, fy1)
     tol_m = lay.mm_to_m(args.simplify)
     track_lines = [LineString(s).simplify(tol_m) for s in track.segments if len(s) >= 2]
-    track_union = unary_union(track_lines)
+    # not unary_union: buffering the noded pieces of a track that crosses itself takes minutes and gigabytes
+    track_union = MultiLineString(track_lines)
     half_w_m = lay.mm_to_m(args.track_width) / 2
     track_poly = track_union.buffer(half_w_m, quad_segs=6).simplify(tol_m / 2)
     erase = None
@@ -1195,7 +1196,7 @@ def build(args):
             svg.path("text", T_body.path_d(F.metres(z), lab, x - 1.6, y + lab * 0.35, "end"))
         # distance ticks: step chosen for <= 10 marks
         km = disp_length / 1000
-        stepk = next(s for s in (1, 2, 5, 10, 20, 50) if km / s <= 10)
+        stepk = next((s for s in (1, 2, 5, 10, 20, 50, 100, 200, 500) if km / s <= 10), 1000)
         end_txt = F.km(disp_length)
         end_lab_w = T_body.width(end_txt, lab)
         x_end = pxy(disp_length, zlo)[0]
