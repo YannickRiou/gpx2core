@@ -35,7 +35,7 @@ from collections import OrderedDict
 import numpy as np
 import requests
 from pyproj import Transformer
-from scipy.ndimage import distance_transform_edt, gaussian_filter
+from scipy.ndimage import gaussian_filter
 from shapely.geometry import LineString, MultiLineString, Polygon, box, shape
 from shapely.ops import linemerge, polygonize, unary_union
 
@@ -339,7 +339,7 @@ class Layout:
         self.M, self.TITLE_H, self.GAP, self.STATS_H = self.M * k, self.TITLE_H * k, self.GAP * k, self.STATS_H * k
         self.profile_h = 0.0 if args.no_profile else args.profile_height
         x0, y0, x1, y1 = track_bbox
-        margin = max(args.margin, 0.08 * max(x1 - x0, y1 - y0))
+        margin = 0.0 if args.bbox else max(args.margin, 0.08 * max(x1 - x0, y1 - y0))
         fx0, fy0, fx1, fy1 = x0 - margin, y0 - margin, x1 + margin, y1 + margin
         fw, fh = fx1 - fx0, fy1 - fy0
         a = fw / fh
@@ -429,7 +429,7 @@ def fetch_dem(bbox, res, cache_dir, layer="ELEVATION.ELEVATIONGRIDCOVERAGE.HIGHR
     W = int(math.ceil((x1 - x0) / res))
     H = int(math.ceil((y1 - y0) / res))
     x1, y1 = x0 + W * res, y0 + H * res
-    key = hashlib.md5(f"{layer}|{x0:.1f}|{y0:.1f}|{W}|{H}|{res}".encode()).hexdigest()[:12]
+    key = hashlib.md5(f"{layer}|{x0:.1f}|{y0:.1f}|{W}|{H}|{res}|sea0".encode()).hexdigest()[:12]
     os.makedirs(cache_dir, exist_ok=True)
     cache = os.path.join(cache_dir, f"dem_{key}.npy")
     if os.path.exists(cache):
@@ -451,12 +451,12 @@ def fetch_dem(bbox, res, cache_dir, layer="ELEVATION.ELEVATIONGRIDCOVERAGE.HIGHR
                 raise RuntimeError(f"IGN WMS request failed ({r.status_code}, {ct}): {r.text[:300]}")
             a = np.frombuffer(r.content, dtype="<f4").reshape(r1 - r0, c1 - c0)
             dem[r0:r1, c0:c1] = a
-    dem[dem < -1000] = np.nan
-    if np.isnan(dem).any():
-        if np.isnan(dem).all():
-            raise RuntimeError("Empty DEM on this extent (outside IGN coverage?)")
-        idx = distance_transform_edt(np.isnan(dem), return_distances=False, return_indices=True)
-        dem = dem[tuple(idx)]
+    # no data (-99999: the sea, abroad) becomes sea level; the server resampling also blends it into
+    # the neighbouring pixels, hence the threshold
+    nodata = ~(dem > -50)
+    if nodata.all():
+        raise RuntimeError("Empty DEM on this extent (outside IGN coverage?)")
+    dem[nodata] = 0.0
     np.save(cache, dem)
     return dem, (x0, y0, x1, y1)
 
@@ -892,6 +892,9 @@ def build_parser(add_output=True, description="GPX -> laser-ready SVG (LightBurn
     ap.add_argument("--format", choices=["auto", "square", "portrait", "landscape"], default="auto",
                     help="plate shape (auto: tight around the track)")
     ap.add_argument("--margin", type=float, default=250.0, help="minimum terrain margin around the track (m)")
+    ap.add_argument("--bbox", type=float, nargs=4, metavar=("W", "S", "E", "N"),
+                    help="area the map must show, in degrees (lon/lat); replaces the framing around the track")
+    ap.add_argument("--no-contours", action="store_true", help="no contour lines")
     ap.add_argument("--interval", type=float, default=0, help="contour interval (m); 0 = automatic")
     ap.add_argument("--target-lines", type=int, default=40, help="number of contour levels aimed at in auto mode")
     ap.add_argument("--index-every", type=int, default=5, help="one index contour every N (0 = none)")
@@ -993,7 +996,12 @@ def build(args):
         args.stats_size = 3.6 * kt
     if args.label_size is None:
         args.label_size = 2.4 * kt
-    lay = Layout(track.bbox, args)
+    bbox = track.bbox
+    if args.bbox:
+        w, s, e, n = args.bbox
+        bx, by = Transformer.from_crs(4326, 2154, always_xy=True).transform([w, e, w, e], [s, s, n, n])
+        bbox = (min(bx), min(by), max(bx), max(by))
+    lay = Layout(bbox, args)
     fx0, fy0, fx1, fy1 = lay.frame
     log(f"Plate: {lay.W} x {lay.H} mm  |  map {lay.map_w:.1f} x {lay.map_h:.1f} mm  |  "
         f"extent {fx1 - fx0:.0f} x {fy1 - fy0:.0f} m  |  scale 1:{1000 / lay.scale:.0f}")
@@ -1051,6 +1059,8 @@ def build(args):
     track_union = MultiLineString(track_lines)
     half_w_m = lay.mm_to_m(args.track_width) / 2
     track_poly = track_union.buffer(half_w_m, quad_segs=6).simplify(tol_m / 2)
+    if args.bbox:                       # the track may leave the chosen area
+        track_poly = track_poly.intersection(frame_poly)
     erase = None
     if args.halo > 0:
         erase = track_union.buffer(half_w_m + lay.mm_to_m(args.halo), quad_segs=4)
@@ -1103,8 +1113,10 @@ def build(args):
     zrange = float(np.nanmax(zvis) - np.nanmin(zvis))
     interval = args.interval or auto_interval(zrange, args.target_lines)
     log(f"Contours: interval {interval:g} m (visible relief {zrange:.0f} m), index every {args.index_every}")
-    normal, index, levels, npts = make_contours(dem, dem_bbox, res, interval, args.smooth, frame_poly, erase,
-                                                tol_m, lay.mm_to_m(args.min_length), args.index_every)
+    normal, index, levels, npts = [], [], [], 0
+    if not args.no_contours:
+        normal, index, levels, npts = make_contours(dem, dem_bbox, res, interval, args.smooth, frame_poly, erase,
+                                                    tol_m, lay.mm_to_m(args.min_length), args.index_every)
     log(f"  {len(normal)} contours + {len(index)} index contours, {npts} vertices, {len(levels)} levels")
 
     # ---- SVG assembly ----
